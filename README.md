@@ -19,9 +19,12 @@ Os subagentes usam `model: opencode/deepseek-v4.1-flash-free` no frontmatter (ve
 Pelo script (recomendado — copia só os agentes, nunca sobrescreve seu `opencode.json`):
 
 ```sh
-./install.sh            # instala no projeto atual: .opencode/agents/
-./install.sh --global   # instala para todos os projetos: ~/.config/opencode/agents/
+./install.sh                              # instala no projeto atual: .opencode/agents/
+./install.sh --project ../outro-projeto   # instala em ../outro-projeto/.opencode/agents
+./install.sh --global                     # instala para todos os projetos: ~/.config/opencode/agents/
 ```
+
+`--project` e `--global` são mutuamente exclusivos; sem argumento, o destino é o diretório atual.
 
 Manualmente, no projeto:
 
@@ -80,11 +83,63 @@ Uma saída de referência do fluxo completo está em [`examples/plano-cafeteria-
 
 - frontmatter obrigatório (`description`, `mode`, `color`) e `permissions` no formato V2 (`action`/`resource`/`effect`);
 - `mode` coerente com o papel (subagente não fixa modelo de sessão; primary não deveria fixar `model`);
-- `default_agent` do `opencode.json` aponta para um agente que existe;
+- `default_agent` do `opencode.json` aponta para um agente existente **e** com `mode: primary`;
 - ausência de caracteres CJK nos textos;
 - bloco "Revisão final" **idêntico** nos cinco agentes (ver manutenção).
 
-Rode com `python3 scripts/validate.py`. O CI (`.github/workflows/validate.yml`) roda o mesmo script em cada push.
+Rode com `python3 scripts/validate.py` ou `make validate`. O CI roda o mesmo script em cada push.
+
+## Testes
+
+A suíte usa `pytest` e cobre o validador e o `install.sh`:
+
+```sh
+python3 -m venv .venv
+.venv/bin/pip install -r requirements-dev.txt
+source .venv/bin/activate                  # ou use .venv/bin/python explicitamente
+
+pytest                                     # 64 testes
+pytest --cov=scripts --cov-report=term-missing
+make test                                  # atalho
+make lint                                  # ruff + shellcheck
+```
+
+- `tests/test_validate.py` — frontmatter, permissões, modo/modelo, CJK, bloco de revisão, `opencode.json`, CLI.
+- `tests/test_install.py` — instalação padrão, `--project [DIR]`, `--project=DIR`, `--global` (com `XDG_CONFIG_HOME` isolado), ajuda, opções inválidas, sobrescrita e garantia de que `opencode.json` não é tocado.
+
+Tudo roda em diretórios temporários: a suíte não escreve no seu `~/.config`.
+
+## Docker
+
+A imagem é só de ferramentas (validar/testar), com usuário não-root (UID 10001), base fixada por digest e sem privilégios:
+
+```sh
+docker compose run --rm validate   # valida os agentes montados como somente leitura
+docker compose run --rm test       # roda a suíte dentro do container
+make docker-validate
+make docker-test
+```
+
+Os serviços usam `read_only`, `tmpfs` para `/tmp`, `cap_drop: ALL` e `no-new-privileges`. Para rodar um teste específico:
+
+```sh
+docker compose run --rm test tests/test_install.py -k global
+```
+
+## CI/CD
+
+- **`.github/workflows/ci.yml`** — em push/PR: lint (`ruff`, `shellcheck`, `hadolint`), testes em Python 3.10/3.12/3.13 com cobertura mínima de 85%, build das imagens, testes dentro do container e scan de vulnerabilidades (Trivy) em `CRITICAL`/`HIGH`; em PR, também `dependency-review`.
+- **`.github/workflows/release.yml`** — ao criar uma tag `v*`: publica a imagem no GHCR com `provenance` e `SBOM` e anexa um `.tar.gz` dos agentes ao release.
+- **`.github/dependabot.yml`** — atualizações semanais de GitHub Actions, dependências Python e imagem base.
+- As actions são fixadas por **commit SHA** (não por tag móvel) e o workflow usa `permissions: contents: read` por padrão.
+
+## Segurança
+
+- `install.sh` só copia os `.md` de `agents/`; nunca executa código do repositório nem altera `opencode.json`.
+- Containers: usuário não-root (UID 10001), `read_only`, `cap_drop: ALL`, `no-new-privileges` e `/tmp` em `tmpfs`.
+- Imagem base fixada por digest; dependências Python pinadas por versão; Dependabot semanal (actions, pip, docker).
+- Trivy falha o CI em vulnerabilidades `CRITICAL`/`HIGH` corrigíveis; PRs com dependência nova de severidade alta são bloqueados pelo `dependency-review`.
+- A suíte de testes roda toda em diretórios temporários e não toca `~/.config`.
 
 ## Notas de manutenção
 

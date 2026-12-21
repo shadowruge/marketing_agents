@@ -14,183 +14,333 @@ from __future__ import annotations
 import json
 import re
 import sys
+from dataclasses import dataclass, field
 from pathlib import Path
 
 try:
     import yaml
 except ImportError:  # pragma: no cover
     print("erro: PyYAML não instalado (pip install pyyaml)", file=sys.stderr)
-    raise SystemExit(2)
+    raise SystemExit(2) from None
 
 ROOT = Path(__file__).resolve().parent.parent
 AGENTS_DIR = ROOT / "agents"
 CONFIG = ROOT / "opencode.json"
 
 REVIEW_HEADING = "## Revisão final (obrigatória)"
-MODES = {"primary", "subagent", "all"}
-EFFECTS = {"allow", "ask", "deny"}
+MODES = frozenset({"primary", "subagent", "all"})
+EFFECTS = frozenset({"allow", "ask", "deny"})
 MODEL_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*(#[A-Za-z0-9._-]+)?$")
 COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 CJK_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
-
-errors: list[str] = []
-warnings: list[str] = []
-
-
-def err(path: Path, message: str) -> None:
-    errors.append(f"{path.relative_to(ROOT)}: {message}")
+FRONTMATTER_RE = re.compile(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
+SCHEMA_URL = "https://opencode.ai/config.json"
+SKIP_DIRS = frozenset({".git", ".venv", "venv", "node_modules", "__pycache__"})
 
 
-def warn(path: Path, message: str) -> None:
-    warnings.append(f"{path.relative_to(ROOT)}: {message}")
+@dataclass
+class Report:
+    """Acumula erros e avisos encontrados durante a validação."""
+
+    errors: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+    def ok(self) -> bool:
+        return not self.errors
+
+    def extend(self, other: Report) -> None:
+        self.errors.extend(other.errors)
+        self.warnings.extend(other.warnings)
 
 
-def split_frontmatter(text: str, path: Path) -> tuple[dict, str]:
-    if not text.startswith("---\n"):
-        err(path, "sem frontmatter YAML (precisa começar com '---')")
-        return {}, text
-    parts = text.split("---\n", 2)
-    if len(parts) < 3:
-        err(path, "frontmatter não fechado com '---'")
-        return {}, text
+@dataclass
+class AgentCheck:
+    """Resultado da checagem de um único arquivo de agente."""
+
+    agent_id: str
+    meta: dict
+    body: str
+    report: Report = field(default_factory=Report)
+
+
+def _rel(path: Path, root: Path) -> str:
     try:
-        meta = yaml.safe_load(parts[1]) or {}
+        return str(path.relative_to(root))
+    except ValueError:
+        return str(path)
+
+
+def parse_frontmatter(text: str) -> tuple[dict, str, str | None]:
+    """Separa o frontmatter YAML do corpo.
+
+    Retorna (meta, body, erro). ``erro`` é None quando o frontmatter é válido.
+    """
+    match = FRONTMATTER_RE.match(text)
+    if not match:
+        return {}, text, "sem frontmatter YAML (precisa começar com '---')"
+    try:
+        meta = yaml.safe_load(match.group(1)) or {}
     except yaml.YAMLError as exc:
-        err(path, f"YAML inválido no frontmatter: {exc}")
-        return {}, parts[2]
+        return {}, text[match.end() :], f"YAML inválido no frontmatter: {exc}"
     if not isinstance(meta, dict):
-        err(path, "frontmatter precisa ser um mapa de chaves")
-        return {}, parts[2]
-    return meta, parts[2]
+        return {}, text[match.end() :], "frontmatter precisa ser um mapa de chaves"
+    return meta, text[match.end() :], None
 
 
-def check_permissions(path: Path, permissions: object) -> None:
+def check_permissions(permissions: object) -> list[str]:
+    """Valida o formato V2 das permissões e devolve as mensagens de erro."""
     if not isinstance(permissions, list):
-        err(path, "'permissions' precisa ser uma lista de regras")
-        return
+        return ["'permissions' precisa ser uma lista de regras"]
+
+    messages: list[str] = []
     for index, rule in enumerate(permissions, start=1):
         if not isinstance(rule, dict):
-            err(path, f"permissions[{index}] precisa ser um mapa com action/resource/effect")
+            messages.append(f"permissions[{index}] precisa ser um mapa com action/resource/effect")
             continue
         missing = {"action", "resource", "effect"} - rule.keys()
         if missing:
-            err(path, f"permissions[{index}] sem {', '.join(sorted(missing))}")
+            messages.append(f"permissions[{index}] sem {', '.join(sorted(missing))}")
         if rule.get("effect") not in EFFECTS:
-            err(path, f"permissions[{index}] effect inválido: {rule.get('effect')!r}")
-        if not isinstance(rule.get("resource"), str) or not rule.get("resource"):
-            err(path, f"permissions[{index}] resource precisa ser string não vazia")
+            messages.append(f"permissions[{index}] effect inválido: {rule.get('effect')!r}")
+        resource = rule.get("resource")
+        if not isinstance(resource, str) or not resource:
+            messages.append(f"permissions[{index}] resource precisa ser string não vazia")
+    return messages
 
 
-def check_agent(path: Path) -> tuple[str, str] | None:
-    meta, body = split_frontmatter(path.read_text(encoding="utf-8"), path)
+def check_agent(path: Path, root: Path = ROOT) -> AgentCheck | None:
+    """Valida um arquivo de agente. Retorna None se o frontmatter não for um mapa."""
+    result = AgentCheck(agent_id=path.stem, meta={}, body="")
+    report = result.report
+    text = path.read_text(encoding="utf-8")
+
+    meta, body, parse_error = parse_frontmatter(text)
+    result.meta = meta
+    result.body = body
+    if parse_error:
+        report.errors.append(f"{_rel(path, root)}: {parse_error}")
+        return result
     if not meta:
         return None
 
-    agent_id = path.stem
     description = meta.get("description")
     if not isinstance(description, str) or not description.strip():
-        err(path, "'description' ausente ou vazia")
+        report.errors.append(f"{_rel(path, root)}: 'description' ausente ou vazia")
     elif len(description) > 120:
-        warn(path, "description longa (a UI mostra pouco texto)")
+        report.warnings.append(f"{_rel(path, root)}: description longa (a UI mostra pouco texto)")
 
     mode = meta.get("mode")
     if mode not in MODES:
-        err(path, f"mode inválido: {mode!r} (use {', '.join(sorted(MODES))})")
+        report.errors.append(
+            f"{_rel(path, root)}: mode inválido: {mode!r} (use {', '.join(sorted(MODES))})"
+        )
 
     color = meta.get("color")
     if not isinstance(color, str) or not COLOR_RE.match(color):
-        err(path, f"color precisa ser hex de 6 dígitos (ex.: \"#e63946\"), recebido {color!r}")
+        report.errors.append(
+            f"{_rel(path, root)}: color precisa ser hex de 6 dígitos "
+            f'(ex.: "#e63946"), recebido {color!r}'
+        )
 
     if "permissions" not in meta:
-        err(path, "'permissions' ausente (negue edit/shell em agentes de conteúdo)")
+        report.errors.append(
+            f"{_rel(path, root)}: 'permissions' ausente (negue edit/shell em agentes de conteúdo)"
+        )
     else:
-        check_permissions(path, meta["permissions"])
+        for message in check_permissions(meta["permissions"]):
+            report.errors.append(f"{_rel(path, root)}: {message}")
 
     model = meta.get("model")
     if mode == "subagent" and not model:
-        warn(path, "subagent sem 'model' — herda o modelo da sessão pai")
+        report.warnings.append(
+            f"{_rel(path, root)}: subagent sem 'model' — herda o modelo da sessão pai"
+        )
     if model is not None:
         if not isinstance(model, str) or not MODEL_RE.match(model):
-            err(path, f"model deve ser 'provider/model' (opcional #variant), recebido {model!r}")
+            report.errors.append(
+                f"{_rel(path, root)}: model deve ser 'provider/model' "
+                f"(opcional #variant), recebido {model!r}"
+            )
         if mode == "primary":
-            warn(path, "agente primary fixando 'model': o modelo vale para a sessão, não para o agente")
+            report.warnings.append(
+                f"{_rel(path, root)}: agente primary fixando 'model': "
+                "o modelo vale para a sessão, não para o agente"
+            )
 
     steps = meta.get("steps")
-    if steps is not None and (not isinstance(steps, int) or steps < 1):
-        err(path, f"steps precisa ser inteiro positivo, recebido {steps!r}")
+    if steps is not None and (isinstance(steps, bool) or not isinstance(steps, int) or steps < 1):
+        report.errors.append(
+            f"{_rel(path, root)}: steps precisa ser inteiro positivo, recebido {steps!r}"
+        )
 
-    if CJK_RE.search(path.read_text(encoding="utf-8")):
-        err(path, "contém caracteres CJK no texto")
+    if CJK_RE.search(text):
+        report.errors.append(f"{_rel(path, root)}: contém caracteres CJK no texto")
 
-    return body, agent_id
+    return result
 
 
-def main() -> int:
-    if not AGENTS_DIR.is_dir():
-        print(f"erro: pasta {AGENTS_DIR} não encontrada", file=sys.stderr)
-        return 1
+def check_review_blocks(blocks: dict[str, str], root: Path = ROOT) -> Report:
+    """Garante que o bloco de revisão final é idêntico em todos os agentes."""
+    report = Report()
+    if len(set(blocks.values())) <= 1:
+        return report
+    reference_id = sorted(blocks)[0]
+    reference = blocks[reference_id]
+    for agent_id, block in sorted(blocks.items()):
+        if block != reference:
+            report.errors.append(
+                f"{_rel(root / 'agents' / f'{agent_id}.md', root)}: "
+                "bloco de revisão final diverge dos demais — "
+                "mantenha idêntico nos cinco agentes"
+            )
+    return report
 
-    agent_files = sorted(AGENTS_DIR.glob("*.md"))
+
+def check_config(config: object, agent_ids: set[str], root: Path = ROOT) -> Report:
+    """Valida o opencode.json contra os agentes encontrados."""
+    report = Report()
+    config_path = root / "opencode.json"
+
+    def err(message: str) -> None:
+        report.errors.append(f"{_rel(config_path, root)}: {message}")
+
+    def warn(message: str) -> None:
+        report.warnings.append(f"{_rel(config_path, root)}: {message}")
+
+    if not isinstance(config, dict):
+        err("configuração precisa ser um objeto JSON")
+        return report
+
+    if config.get("$schema") != SCHEMA_URL:
+        err(f"'$schema' deve apontar para {SCHEMA_URL}")
+
+    default_agent = config.get("default_agent")
+    if not default_agent:
+        warn("'default_agent' ausente — o diretor não será o agente padrão")
+    elif default_agent not in agent_ids:
+        err(f"default_agent {default_agent!r} não corresponde a nenhum arquivo em agents/")
+
+    model = config.get("model")
+    if model is not None and (not isinstance(model, str) or not MODEL_RE.match(model)):
+        err(f"model inválido: {model!r}")
+
+    return report
+
+
+def check_default_agent_mode(
+    default_agent: str | None, modes: dict[str, str], root: Path = ROOT
+) -> Report:
+    """Exige que o default_agent exista e seja um agente primary."""
+    report = Report()
+    if not default_agent or default_agent not in modes:
+        return report
+    if modes[default_agent] != "primary":
+        report.errors.append(
+            f"{_rel(root / 'opencode.json', root)}: default_agent {default_agent!r} "
+            f"tem mode {modes[default_agent]!r}; só um agente primary pode ser padrão"
+        )
+    return report
+
+
+def iter_markdown(root: Path) -> list[Path]:
+    """Lista Markdown do repositório, ignorando diretórios de ferramentas."""
+    paths: list[Path] = []
+    for path in sorted(root.rglob("*.md")):
+        parts = path.relative_to(root).parts[:-1]
+        if any(part.startswith(".") or part in SKIP_DIRS for part in parts):
+            continue
+        paths.append(path)
+    return paths
+
+
+def scan_markdown_cjk(root: Path) -> Report:
+    """Procura caracteres CJK em qualquer Markdown fora de agents/."""
+    report = Report()
+    agents_dir = root / "agents"
+    for path in iter_markdown(root):
+        if agents_dir in path.parents:
+            continue
+        if CJK_RE.search(path.read_text(encoding="utf-8")):
+            report.errors.append(f"{_rel(path, root)}: contém caracteres CJK no texto")
+    return report
+
+
+def validate_repository(root: Path = ROOT) -> Report:
+    """Executa todas as checagens e devolve o relatório consolidado."""
+    root = Path(root)
+    agents_dir = root / "agents"
+    report = Report()
+
+    if not agents_dir.is_dir():
+        report.errors.append(f"pasta {agents_dir} não encontrada")
+        return report
+
+    agent_files = sorted(agents_dir.glob("*.md"))
     if not agent_files:
-        print("erro: nenhum agente em agents/", file=sys.stderr)
-        return 1
+        report.errors.append("nenhum agente em agents/")
+        return report
 
     ids: set[str] = set()
+    modes: dict[str, str] = {}
     review_blocks: dict[str, str] = {}
 
     for path in agent_files:
-        result = check_agent(path)
-        if result is None:
+        checked = check_agent(path, root)
+        if checked is None:
             continue
-        body, agent_id = result
-        ids.add(agent_id)
+        report.extend(checked.report)
+        ids.add(checked.agent_id)
 
-        marker = body.find(REVIEW_HEADING)
+        mode = checked.meta.get("mode")
+        if isinstance(mode, str):
+            modes[checked.agent_id] = mode
+
+        marker = checked.body.find(REVIEW_HEADING)
         if marker == -1:
-            err(path, "bloco '## Revisão final (obrigatória)' ausente")
+            report.errors.append(
+                f"{_rel(path, root)}: bloco '## Revisão final (obrigatória)' ausente"
+            )
             continue
-        review_blocks[agent_id] = body[marker:].strip()
+        review_blocks[checked.agent_id] = checked.body[marker:].strip()
 
-    if len(set(review_blocks.values())) > 1:
-        reference = review_blocks[sorted(review_blocks)[0]]
-        for agent_id, block in sorted(review_blocks.items()):
-            if block != reference:
-                err(
-                    AGENTS_DIR / f"{agent_id}.md",
-                    "bloco de revisão final diverge dos demais — mantenha idêntico nos cinco agentes",
-                )
+    report.extend(check_review_blocks(review_blocks, root))
 
-    if not CONFIG.exists():
-        err(CONFIG, "arquivo de configuração ausente")
+    config_path = root / "opencode.json"
+    config: dict = {}
+    if not config_path.exists():
+        report.errors.append(f"{_rel(config_path, root)}: arquivo de configuração ausente")
     else:
         try:
-            config = json.loads(CONFIG.read_text(encoding="utf-8"))
+            config = json.loads(config_path.read_text(encoding="utf-8"))
         except json.JSONDecodeError as exc:
-            err(CONFIG, f"JSON inválido: {exc}")
-            config = {}
-        if isinstance(config, dict):
-            if config.get("$schema") != "https://opencode.ai/config.json":
-                err(CONFIG, "'$schema' deve apontar para https://opencode.ai/config.json")
-            default_agent = config.get("default_agent")
-            if not default_agent:
-                warn(CONFIG, "'default_agent' ausente — o diretor não será o agente padrão")
-            elif default_agent not in ids:
-                err(CONFIG, f"default_agent {default_agent!r} não corresponde a nenhum arquivo em agents/")
-            model = config.get("model")
-            if model is not None and (not isinstance(model, str) or not MODEL_RE.match(model)):
-                err(CONFIG, f"model inválido: {model!r}")
+            report.errors.append(f"{_rel(config_path, root)}: JSON inválido: {exc}")
+        else:
+            report.extend(check_config(config, ids, root))
+            if isinstance(config, dict):
+                report.extend(check_default_agent_mode(config.get("default_agent"), modes, root))
 
-    for path in sorted(ROOT.rglob("*.md")):
-        if CJK_RE.search(path.read_text(encoding="utf-8")):
-            err(path, "contém caracteres CJK no texto")
+    report.extend(scan_markdown_cjk(root))
+    return report
 
-    for message in warnings:
+
+def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] in {"-h", "--help"}:
+        print(__doc__.strip())
+        return 0
+
+    report = validate_repository(ROOT)
+    for message in report.warnings:
         print(f"aviso: {message}")
-    for message in errors:
+    for message in report.errors:
         print(f"erro:  {message}")
 
-    print(f"\n{len(agent_files)} agentes verificados — {len(errors)} erro(s), {len(warnings)} aviso(s)")
-    return 1 if errors else 0
+    total = len(sorted((ROOT / "agents").glob("*.md")))
+    print(
+        f"\n{total} agentes verificados — "
+        f"{len(report.errors)} erro(s), {len(report.warnings)} aviso(s)"
+    )
+    return 1 if report.errors else 0
 
 
 if __name__ == "__main__":

@@ -27,7 +27,7 @@ Formato de entrega:
 - **Esboço do conteúdo** (títulos e tópicos)
 - **SEO on-page** (meta title, meta description, links internos sugeridos)
 
-Use websearch para validar tendências quando necessário. Não edite arquivos de projeto.
+Não edite arquivos de projeto. Apenas produza a análise.
 
 ## Checagem específica do papel
 

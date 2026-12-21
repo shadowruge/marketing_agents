@@ -1,0 +1,46 @@
+name: marketing-agents
+
+services:
+  # Valida os arquivos do repositório montados como somente leitura.
+  validate:
+    build:
+      context: .
+      target: runtime
+    image: marketing-agents:local
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    volumes:
+      - ./agents:/app/agents:ro
+      - ./examples:/app/examples:ro
+      - ./README.md:/app/README.md:ro
+      - ./opencode.json:/app/opencode.json:ro
+
+  # Roda a suíte de testes com o código do host montado como somente leitura.
+  test:
+    build:
+      context: .
+      target: test
+    image: marketing-agents-test:local
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      COVERAGE_FILE: /tmp/.coverage
+    volumes:
+      - ./scripts:/app/scripts:ro
+      - ./tests:/app/tests:ro
+      - ./agents:/app/agents:ro
+      - ./examples:/app/examples:ro
+      - ./install.sh:/app/install.sh:ro
+      - ./README.md:/app/README.md:ro
+      - ./opencode.json:/app/opencode.json:ro
